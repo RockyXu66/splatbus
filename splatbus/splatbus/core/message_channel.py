@@ -14,6 +14,8 @@ from splatbus.camera import IPCCamera
 from .BaseSocket import BaseSocketServer
 from .utils import quat_mul, quat_to_rot, unity_pose_to_gs
 
+SH_C0 = 0.28209479177387814
+
 
 class MessageSocketServer(BaseSocketServer):
     def __init__(
@@ -30,6 +32,7 @@ class MessageSocketServer(BaseSocketServer):
         self._timestamp_override: Optional[int] = None
         self.gaussians_xyz_ori = None
         self.gaussians_rotation_ori = None
+        self._gaussians = None
         self.gaussians_xyz = None
         self.gaussians_color = None
         self.flip_y = flip_y
@@ -181,16 +184,22 @@ class MessageSocketServer(BaseSocketServer):
                 np.array([pos["x"], pos["y"], pos["z"]])
             ).float().to(gaussians._xyz.device)
 
-        # Cache current posed positions and base RGB color for the Blender client.
-        self.gaussians_xyz = gaussians._xyz.detach().clone()
+        self._gaussians = gaussians
+        self.gaussians_xyz = None
+        self.gaussians_color = None
+
+    def _rgb_points(self):
+        if self.gaussians_xyz is not None:
+            return self.gaussians_xyz, self.gaussians_color
+        gaussians = self._gaussians
+        if gaussians is None:
+            return None, None
+        xyz = gaussians._xyz.detach()
         features_dc = getattr(gaussians, "_features_dc", None)
-        if features_dc is not None:
-            color = torch.sigmoid(features_dc.detach().clone())
-            if color.dim() == 3 and color.shape[1] == 1:
-                color = color.squeeze(1)
-            self.gaussians_color = color
-        else:
-            self.gaussians_color = None
+        if features_dc is None:
+            return xyz, None
+        dc = features_dc.detach().reshape(features_dc.shape[0], -1)[:, :3]
+        return xyz, (SH_C0 * dc + 0.5).clamp(0.0, 1.0)
 
     def update_rgb_points(self, xyz, rgb):
         if isinstance(xyz, np.ndarray):
@@ -244,8 +253,7 @@ class MessageSocketServer(BaseSocketServer):
         elif payload.get("type") == "timestamp":
             self._timestamp_override = payload.get("timestamp_index", None)
         elif payload.get("type") == "get_gaussians":
-            gaussians_xyz = self.gaussians_xyz
-            gaussians_color = self.gaussians_color
+            gaussians_xyz, gaussians_color = self._rgb_points()
             if gaussians_xyz is None:
                 self.send_message({"count": 0, "positions": "", "colors": ""})
             else:
